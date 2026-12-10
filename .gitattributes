@@ -1,0 +1,9 @@
+* text=auto
+
+# Shell scripts must check out with LF regardless of platform autocrlf
+# settings, or bash fails on them with `$'\r': command not found`.
+*.sh text eol=lf
+
+# Generated; regenerate with scripts/generate.sh.
+src/api/** linguist-generated=true eol=lf
+src/api_version.rs linguist-generated=true eol=lf

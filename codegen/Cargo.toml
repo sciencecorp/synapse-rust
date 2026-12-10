@@ -1,0 +1,9 @@
+[package]
+name = "codegen"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+protox = "0.10"
+tonic-prost-build = "0.14"
