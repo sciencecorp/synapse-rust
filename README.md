@@ -8,7 +8,7 @@ Add the crate to your project. The package is named `science-synapse` and is imp
 
 ```toml
 [dependencies]
-science-synapse = { git = "https://github.com/sciencecorp/synapse-rust" }
+science-synapse = { git = "https://github.com/sciencecorp/synapse-rust", tag = "v1.0.0" }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
