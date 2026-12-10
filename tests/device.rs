@@ -816,6 +816,35 @@ async fn interrupted_download_resumes_where_it_stopped() {
 }
 
 #[tokio::test]
+async fn refused_restart_does_not_relabel_the_old_partial() {
+    let h = Harness::start().await;
+    let device = h.device(None);
+    let local = h.path("rec.h5");
+    // What an interrupted download of an older version left behind.
+    std::fs::write(h.path("rec.h5.partial"), b"01234567").unwrap();
+    std::fs::write(
+        h.path("rec.h5.partial.json"),
+        r#"{"modified":1700,"size":10}"#,
+    )
+    .unwrap();
+
+    // The device refuses (the file is gone) before any byte arrives.
+    let newer = DownloadOptions {
+        stamp: Some(Stamp {
+            size: 24,
+            modified: 1800,
+        }),
+        ..Default::default()
+    };
+    device
+        .download_file("rec.h5", &local, newer)
+        .await
+        .unwrap_err();
+    // Old bytes under the new stamp would be continued by the next call.
+    assert!(!h.path("rec.h5.partial").exists());
+}
+
+#[tokio::test]
 async fn partial_of_another_version_is_restarted() {
     let h = Harness::start().await;
     let device = h.device(None);

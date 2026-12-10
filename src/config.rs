@@ -51,12 +51,16 @@ impl Config {
     /// Adds a node, gives it the next id (one more than the highest in use,
     /// so 1, 2, 3... in the usual case) and returns that id.
     pub fn add(&mut self, node: Node) -> Result<u32> {
-        let id = self.next_id();
+        let id = self.next_id().ok_or_else(|| {
+            Error::InvalidArgument("no node id is left above the highest in use".into())
+        })?;
         self.add_with_id(node, id)
     }
 
-    fn next_id(&self) -> u32 {
-        self.nodes.iter().filter_map(|n| n.id).max().unwrap_or(0) + 1
+    /// One more than the highest id in use, unless that is the last id there is.
+    fn next_id(&self) -> Option<u32> {
+        let highest = self.nodes.iter().filter_map(|n| n.id).max().unwrap_or(0);
+        highest.checked_add(1)
     }
 
     /// Adds a node under an id of the caller's choosing, which must be
@@ -127,9 +131,17 @@ impl Config {
                 });
             }
         }
-        for (id, (index, mut node)) in (config.next_id()..).zip(unnumbered) {
-            node.id = Some(id);
-            config.nodes[index] = node;
+        if !unnumbered.is_empty() {
+            // Above the highest id in use, then, should those run out, any id
+            // that is free.
+            let mut used: std::collections::HashSet<u32> =
+                config.nodes.iter().filter_map(|n| n.id).collect();
+            let above = config.next_id().map(|next| next..=u32::MAX);
+            let mut ids = above.into_iter().flatten().chain(1..=u32::MAX);
+            for (index, mut node) in unnumbered {
+                node.id = ids.find(|id| used.insert(*id));
+                config.nodes[index] = node;
+            }
         }
         for c in proto.connections {
             if config.node(c.src_node_id).is_some() && config.node(c.dst_node_id).is_some() {
@@ -218,6 +230,28 @@ mod tests {
         assert_eq!(proto.connections[0].dst_node_id, 2);
 
         assert_eq!(Config::from_proto(proto), config);
+    }
+
+    #[test]
+    fn the_highest_id_does_not_overflow() {
+        let mut config = Config::new();
+        config
+            .add_with_id(Node::spike_binner(Default::default()), u32::MAX)
+            .unwrap();
+        assert!(config.add(Node::spike_binner(Default::default())).is_err());
+
+        let proto = DeviceConfiguration {
+            nodes: vec![
+                crate::api::NodeConfig {
+                    id: u32::MAX,
+                    ..Default::default()
+                },
+                crate::api::NodeConfig::default(),
+            ],
+            ..Default::default()
+        };
+        let config = Config::from_proto(proto);
+        assert_eq!(config.nodes()[1].to_proto().id, 1);
     }
 
     #[test]

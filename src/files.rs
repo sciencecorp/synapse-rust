@@ -149,6 +149,18 @@ impl Device {
         if let Some(dir) = local.parent().filter(|d| !d.as_os_str().is_empty()) {
             fs::create_dir_all(dir).await?;
         }
+        if start == 0 {
+            // Before the new stamp is written: a partial of another version
+            // must never be left carrying this version's stamp, or a later
+            // call would continue it. The device can refuse the download
+            // before this file is ever reopened and emptied.
+            match fs::remove_file(&partial).await {
+                Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                    return Err(error.into())
+                }
+                _ => {}
+            }
+        }
         match options.stamp {
             Some(stamp) => {
                 let json = serde_json::json!({"size": stamp.size, "modified": stamp.modified});

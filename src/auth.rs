@@ -44,6 +44,27 @@ pub const OPEN_METHODS: [&str; 2] = [
 /// without a token.
 const SERIAL_LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Makes each save and remove in this process one step, so two of them cannot
+/// both start from the same file and lose each other's change. Other
+/// processes (`synapsectl` among them) are not held off: the file has no lock.
+static STORE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// The time limit a call carries in its `grpc-timeout` header, if it has one.
+fn call_timeout(headers: &http::HeaderMap) -> Option<Duration> {
+    let value = headers.get("grpc-timeout")?.to_str().ok()?;
+    let (amount, unit) = value.split_at(value.len().checked_sub(1)?);
+    let amount: u64 = amount.parse().ok()?;
+    Some(match unit {
+        "H" => Duration::from_secs(amount.saturating_mul(3600)),
+        "M" => Duration::from_secs(amount.saturating_mul(60)),
+        "S" => Duration::from_secs(amount),
+        "m" => Duration::from_millis(amount),
+        "u" => Duration::from_micros(amount),
+        "n" => Duration::from_nanos(amount),
+        _ => return None,
+    })
+}
+
 /// One stored pairing.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TokenEntry {
@@ -135,6 +156,9 @@ pub fn save_token_to(path: &Path, serial: &str, name: &str, token: &str) -> io::
     // The name is only a hint, so it is made to fit rather than refused.
     let name = name.split_whitespace().collect::<Vec<_>>().join("-");
     let name = if name.is_empty() { "-" } else { name.as_str() };
+    let _held = STORE_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let mut tokens = load_tokens_from(path);
     tokens.insert(
         serial.to_owned(),
@@ -148,6 +172,9 @@ pub fn save_token_to(path: &Path, serial: &str, name: &str, token: &str) -> io::
 
 /// Like [`remove_token`], from a file of the caller's choosing.
 pub fn remove_token_from(path: &Path, serial: &str) -> io::Result<bool> {
+    let _held = STORE_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let mut tokens = load_tokens_from(path);
     if tokens.remove(serial).is_none() {
         return Ok(false);
@@ -252,29 +279,42 @@ impl AuthChannel {
         *self.shared.token.lock().await = TokenState::Resolved(token.and_then(bearer));
     }
 
-    async fn token(shared: &Shared, channel: Channel) -> Option<HeaderValue> {
-        let mut state = shared.token.lock().await;
+    /// `limit` is the calling request's own time limit: the lookup happens
+    /// before that request is sent, so it must not outlast it.
+    async fn token(
+        shared: &Shared,
+        channel: Channel,
+        limit: Option<Duration>,
+    ) -> Option<HeaderValue> {
+        let limit = limit.map_or(SERIAL_LOOKUP_TIMEOUT, |l| l.min(SERIAL_LOOKUP_TIMEOUT));
+        let mut state = tokio::time::timeout(limit, shared.token.lock())
+            .await
+            .ok()?;
         if let TokenState::Resolved(token) = &*state {
             return token.clone();
         }
         // A lookup that could not reach the device is not remembered: the
         // device may only be unreachable for now, and the next call tries
         // again.
-        let token = Self::lookup(&shared.token_file, channel).await?;
+        let token = Self::lookup(&shared.token_file, channel, limit).await?;
         *state = TokenState::Resolved(token.clone());
         token
     }
 
     /// The stored token for the device on `channel`, if it has one. `None`
     /// when the device could not be asked for its serial.
-    async fn lookup(token_file: &Path, channel: Channel) -> Option<Option<HeaderValue>> {
+    async fn lookup(
+        token_file: &Path,
+        channel: Channel,
+        limit: Duration,
+    ) -> Option<Option<HeaderValue>> {
         let tokens = load_tokens_from(token_file);
         if tokens.is_empty() {
             // Nothing paired anywhere: do not pay for an Info call.
             return Some(None);
         }
         let mut request = tonic::Request::new(());
-        request.set_timeout(SERIAL_LOOKUP_TIMEOUT);
+        request.set_timeout(limit);
         let info = SynapseDeviceClient::new(channel).info(request).await.ok()?;
         let entry = tokens.get(&info.into_inner().serial);
         Some(entry.and_then(|entry| bearer(&entry.token)))
@@ -297,7 +337,8 @@ impl Service<http::Request<Body>> for AuthChannel {
         let shared = self.shared.clone();
         Box::pin(async move {
             if !OPEN_METHODS.contains(&request.uri().path()) {
-                if let Some(token) = Self::token(&shared, inner.clone()).await {
+                let limit = call_timeout(request.headers());
+                if let Some(token) = Self::token(&shared, inner.clone(), limit).await {
                     request.headers_mut().insert(AUTHORIZATION, token);
                 }
             }
@@ -309,6 +350,18 @@ impl Service<http::Request<Body>> for AuthChannel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn call_timeout_reads_the_grpc_header() {
+        let mut headers = http::HeaderMap::new();
+        assert_eq!(call_timeout(&headers), None);
+        headers.insert("grpc-timeout", HeaderValue::from_static("200m"));
+        assert_eq!(call_timeout(&headers), Some(Duration::from_millis(200)));
+        headers.insert("grpc-timeout", HeaderValue::from_static("3S"));
+        assert_eq!(call_timeout(&headers), Some(Duration::from_secs(3)));
+        headers.insert("grpc-timeout", HeaderValue::from_static("soon"));
+        assert_eq!(call_timeout(&headers), None);
+    }
 
     #[test]
     fn missing_file_is_empty() {
